@@ -1,20 +1,20 @@
 import argparse
 import base64
+import gzip
 import html
+import http.cookiejar
 import json
 import os
 import re
+import ssl
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-
-import requests
-import urllib3
-from bs4 import BeautifulSoup
-from requests.adapters import HTTPAdapter
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+from html.parser import HTMLParser
 
 FALLBACK_DOMAINS = [
     "https://rdza2j.movielinkbd.cx",
@@ -25,7 +25,7 @@ FILTER_PATH = "/filter/movies+hindidub"
 DEFAULT_CATEGORY = os.getenv("CATEGORY_LABEL", "Hindi Dubbed")
 OUTPUT_FILE = os.getenv(
     "OUTPUT_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "hindidub_movies.json"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "handi_dab.json"),
 )
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -33,17 +33,107 @@ USER_AGENT = (
     "Chrome/158.0.0.0 Safari/537.36"
 )
 
+VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+}
+
+SSL_CONTEXT = ssl.create_default_context()
+SSL_CONTEXT.check_hostname = False
+SSL_CONTEXT.verify_mode = ssl.CERT_NONE
+
 
 def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def create_session() -> requests.Session:
-    session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=0)
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-    return session
+class MiniNode:
+    def __init__(self, tag: str, attrs: dict = None, parent=None):
+        self.tag = tag
+        self.attrs = attrs or {}
+        self.parent = parent
+        self.children = []
+
+    def has_class(self, class_name: str) -> bool:
+        classes = self.attrs.get("class", "").split()
+        return class_name in classes
+
+    def get(self, attr: str, default=None):
+        return self.attrs.get(attr, default)
+
+    def get_text(self, sep: str = "", strip: bool = False) -> str:
+        parts = []
+        for child in self.children:
+            if isinstance(child, str):
+                parts.append(child)
+            elif isinstance(child, MiniNode):
+                parts.append(child.get_text(sep=sep, strip=False))
+        text = sep.join(parts)
+        return text.strip() if strip else text
+
+    def find_all(self, tag: str = None, class_name: str = None) -> list:
+        matches = []
+        for child in self.children:
+            if isinstance(child, MiniNode):
+                tag_ok = (tag is None) or (child.tag == tag)
+                cls_ok = (class_name is None) or child.has_class(class_name)
+                if tag_ok and cls_ok:
+                    matches.append(child)
+                matches.extend(child.find_all(tag=tag, class_name=class_name))
+        return matches
+
+    def find(self, tag: str = None, class_name: str = None):
+        for child in self.children:
+            if isinstance(child, MiniNode):
+                tag_ok = (tag is None) or (child.tag == tag)
+                cls_ok = (class_name is None) or child.has_class(class_name)
+                if tag_ok and cls_ok:
+                    return child
+                found = child.find(tag=tag, class_name=class_name)
+                if found is not None:
+                    return found
+        return None
+
+
+class MiniDOMParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = MiniNode("document")
+        self.current = self.root
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        t = tag.lower()
+        attr_dict = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        node = MiniNode(t, attr_dict, self.current)
+        self.current.children.append(node)
+        if t not in VOID_TAGS:
+            self.current = node
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        curr = self.current
+        while curr is not None and curr.parent is not None:
+            if curr.tag == t:
+                self.current = curr.parent
+                return
+            curr = curr.parent
+
+    def handle_data(self, data: str) -> None:
+        self.current.children.append(data)
+
+
+def parse_html(raw_html: str) -> MiniNode:
+    parser = MiniDOMParser()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.root
+
+
+def create_opener() -> urllib.request.OpenerDirector:
+    cj = http.cookiejar.CookieJar()
+    https_handler = urllib.request.HTTPSHandler(context=SSL_CONTEXT)
+    cookie_handler = urllib.request.HTTPCookieProcessor(cj)
+    return urllib.request.build_opener(https_handler, cookie_handler)
 
 
 def build_headers(referer: str = "", dest: str = "document", site: str = "same-origin", cookie: str = "") -> dict:
@@ -51,6 +141,7 @@ def build_headers(referer: str = "", dest: str = "document", site: str = "same-o
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9,bn;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
         "Cache-Control": "no-cache",
         "Pragma": "no-cache",
         "Sec-Fetch-Dest": dest,
@@ -64,26 +155,46 @@ def build_headers(referer: str = "", dest: str = "document", site: str = "same-o
     return headers
 
 
+def decode_response_bytes(raw: bytes, encoding: str) -> str:
+    enc = (encoding or "").lower()
+    try:
+        if "gzip" in enc:
+            raw = gzip.decompress(raw)
+        elif "deflate" in enc:
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+    except Exception:
+        pass
+    return raw.decode("utf-8", errors="replace")
+
+
 def fetch_single(
-    session: requests.Session,
+    opener: urllib.request.OpenerDirector,
     url: str,
     referer: str = "",
     dest: str = "document",
     cookie: str = "",
     timeout: int = 20,
 ) -> dict:
+    req = urllib.request.Request(url, headers=build_headers(referer, dest, "same-origin", cookie))
     try:
-        resp = session.get(
-            url,
-            headers=build_headers(referer, dest, "same-origin", cookie),
-            timeout=timeout,
-            verify=False,
-            allow_redirects=True,
-        )
+        with opener.open(req, timeout=timeout) as resp:
+            code = resp.getcode() or 200
+            raw = resp.read()
+            encoding = resp.headers.get("Content-Encoding", "")
+            body = decode_response_bytes(raw, encoding)
+            return {
+                "body": body,
+                "code": code,
+                "error": "",
+            }
+    except urllib.error.HTTPError as exc:
         return {
-            "body": resp.text or "",
-            "code": resp.status_code,
-            "error": "",
+            "body": "",
+            "code": exc.code,
+            "error": str(exc.reason),
         }
     except Exception as exc:
         return {
@@ -94,7 +205,7 @@ def fetch_single(
 
 
 def fetch_batch(
-    session: requests.Session,
+    opener: urllib.request.OpenerDirector,
     requests_map: dict,
     dest: str = "document",
     max_workers: int = 5,
@@ -108,7 +219,7 @@ def fetch_batch(
         future_to_key = {
             executor.submit(
                 fetch_single,
-                session,
+                opener,
                 req["url"],
                 req.get("referer", ""),
                 dest,
@@ -128,22 +239,23 @@ def fetch_batch(
     for key, req in requests_map.items():
         if not results.get(key):
             time.sleep(0.4)
-            retry = fetch_single(session, req["url"], req.get("referer", ""), dest, cookie, 20)
+            retry = fetch_single(opener, req["url"], req.get("referer", ""), dest, cookie, 20)
             results[key] = retry["body"]
 
     return results
 
 
-def probe_single_item(session: requests.Session, url: str, referer: str = "") -> dict:
+def probe_single_item(opener: urllib.request.OpenerDirector, url: str, referer: str = "") -> dict:
     info = {"url": url, "type": "", "size": 0}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Referer": referer,
+        "Accept": "*/*",
+        "Range": "0-0",
+    }
+    req = urllib.request.Request(url, headers=headers)
     try:
-        headers = {
-            "User-Agent": USER_AGENT,
-            "Referer": referer,
-            "Accept": "*/*",
-            "Range": "0-0",
-        }
-        with session.get(url, headers=headers, timeout=12, verify=False, allow_redirects=True, stream=True) as resp:
+        with opener.open(req, timeout=12) as resp:
             ctype = resp.headers.get("Content-Type", "")
             if ctype:
                 info["type"] = ctype.strip().lower()
@@ -156,19 +268,20 @@ def probe_single_item(session: requests.Session, url: str, referer: str = "") ->
                 clen = resp.headers.get("Content-Length", "").strip()
                 if clen.isdigit() and int(clen) > 1:
                     info["size"] = int(clen)
+            resp.read(1)
     except Exception:
         pass
     return info
 
 
-def probe_batch(session: requests.Session, requests_map: dict, max_workers: int = 6) -> dict:
+def probe_batch(opener: urllib.request.OpenerDirector, requests_map: dict, max_workers: int = 6) -> dict:
     if not requests_map:
         return {}
 
     meta = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_key = {
-            executor.submit(probe_single_item, session, req["url"], req.get("referer", "")): key
+            executor.submit(probe_single_item, opener, req["url"], req.get("referer", "")): key
             for key, req in requests_map.items()
         }
         for future in as_completed(future_to_key):
@@ -329,34 +442,38 @@ def parse_detail_metadata(detail_html: str, fallback: dict) -> dict:
         if yt:
             data["triler"] = yt if yt.startswith("http") else f"https://www.youtube.com/watch?v={yt}"
 
-    soup = BeautifulSoup(detail_html, "html.parser")
+    doc = parse_html(detail_html)
 
-    h1 = soup.select_one("div.movie-info-view h1")
+    info_view = doc.find("div", "movie-info-view")
+    h1 = info_view.find("h1") if info_view else None
     if h1:
         clean_title = re.sub(r"\s+", " ", h1.get_text(strip=True))
         if clean_title:
             data["title"] = clean_title
 
-    poster_img = soup.select_one("div.movie-card-view img")
+    card_view = doc.find("div", "movie-card-view")
+    poster_img = card_view.find("img") if card_view else None
     if poster_img:
         p_src = (poster_img.get("src") or poster_img.get("data-src") or "").strip()
         if p_src and not p_src.startswith("data:image"):
             data["posterUrl"] = p_src
             data["sliderUrl"] = p_src
 
-    story_node = soup.select_one("p.story-text")
+    story_node = doc.find("p", "story-text")
     if story_node:
         story = re.sub(r"\s+", " ", story_node.get_text(strip=True))
         if story:
             data["storyline"] = story
 
-    cast_node = soup.select_one("div.mlbd-cast__row a.mlbd-cast__p b")
+    cast_row = doc.find("div", "mlbd-cast__row")
+    cast_p = cast_row.find("a", "mlbd-cast__p") if cast_row else None
+    cast_node = cast_p.find("b") if cast_p else None
     if cast_node:
         cast_name = cast_node.get_text(strip=True)
         if cast_name:
             data["director"] = cast_name
 
-    for line in soup.select("p.info-line"):
+    for line in doc.find_all("p", "info-line"):
         txt = re.sub(r"\s+", " ", line.get_text(" ", strip=True))
 
         if "IMDb:" in txt:
@@ -408,7 +525,11 @@ def detect_total_pages(page_html: str, current_page: int) -> int:
         if n > max_page:
             max_page = n
 
-    m_jump = re.search(r'class=["\'][^"\']*mlbd-pagejump-input[^"\']*["\'][^>]*max=["\'](\d+)["\']', page_html, re.IGNORECASE)
+    m_jump = re.search(
+        r'class=["\'][^"\']*mlbd-pagejump-input[^"\']*["\'][^>]*max=["\'](\d+)["\']',
+        page_html,
+        re.IGNORECASE,
+    )
     if m_jump:
         n = int(m_jump.group(1))
         if n > max_page:
@@ -423,12 +544,12 @@ def detect_total_pages(page_html: str, current_page: int) -> int:
     return max_page
 
 
-def resolve_active_domain(session: requests.Session, filter_path: str, cookie: str = "") -> str:
+def resolve_active_domain(opener: urllib.request.OpenerDirector, filter_path: str, cookie: str = "") -> str:
     env_domain = os.getenv("BASE_DOMAIN", "").strip().rstrip("/")
     candidates = [env_domain] if env_domain else FALLBACK_DOMAINS
 
     for domain in candidates:
-        res = fetch_single(session, f"{domain}{filter_path}", f"{domain}/", "document", cookie, 15)
+        res = fetch_single(opener, f"{domain}{filter_path}", f"{domain}/", "document", cookie, 15)
         if res["code"] == 200 and "movie-card" in res["body"]:
             log(f"[*] Active domain selected: {domain}")
             return domain
@@ -511,7 +632,7 @@ def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str
 
 
 def scrape_single_page(
-    session: requests.Session,
+    opener: urllib.request.OpenerDirector,
     page: int,
     base_domain: str,
     filter_path: str,
@@ -522,7 +643,7 @@ def scrape_single_page(
 
     list_res = {"body": "", "code": 0, "error": ""}
     for _ in range(2):
-        list_res = fetch_single(session, target_url, f"{base_domain}/", "document", custom_cookie, 20)
+        list_res = fetch_single(opener, target_url, f"{base_domain}/", "document", custom_cookie, 20)
         if list_res["body"] and list_res["code"] == 200:
             break
         time.sleep(0.8)
@@ -539,18 +660,18 @@ def scrape_single_page(
         }
 
     total_pages = detect_total_pages(list_res["body"], page)
-    soup = BeautifulSoup(list_res["body"], "html.parser")
+    doc = parse_html(list_res["body"])
 
     items = []
     movie_links = {}
-    cards = soup.select("div.movie-card")
+    cards = doc.find_all("div", "movie-card")
 
     for card in cards:
-        title_node = card.select_one("a.title")
-        img_node = card.select_one("img")
-        rating_node = card.select_one("span.rating-badge")
-        quality_node = card.select_one("span.quality")
-        lang_node = card.select_one("span.language")
+        title_node = card.find("a", "title")
+        img_node = card.find("img")
+        rating_node = card.find("span", "rating-badge")
+        quality_node = card.find("span", "quality")
+        lang_node = card.find("span", "language")
 
         raw_link = title_node.get("href", "").strip() if title_node else ""
         full_link = f"{base_domain}{raw_link}" if (raw_link and not raw_link.startswith("http")) else raw_link
@@ -625,7 +746,7 @@ def scrape_single_page(
         for idx, link in movie_links.items()
         if link
     }
-    movie_pages = fetch_batch(session, movie_requests, dest="document", max_workers=5, cookie=custom_cookie)
+    movie_pages = fetch_batch(opener, movie_requests, dest="document", max_workers=5, cookie=custom_cookie)
 
     iframe_urls = {}
     iframe_requests = {}
@@ -640,7 +761,7 @@ def scrape_single_page(
                 "referer": movie_links[idx],
             }
 
-    iframe_pages = fetch_batch(session, iframe_requests, dest="iframe", max_workers=5, cookie=custom_cookie)
+    iframe_pages = fetch_batch(opener, iframe_requests, dest="iframe", max_workers=5, cookie=custom_cookie)
 
     parsed_streams = {}
     probe_requests = {}
@@ -657,7 +778,7 @@ def scrape_single_page(
                     "referer": iframe_urls.get(idx, f"{base_domain}/"),
                 }
 
-    probed_results = probe_batch(session, probe_requests, max_workers=6)
+    probed_results = probe_batch(opener, probe_requests, max_workers=6)
 
     with_stream = 0
     for idx, parsed in parsed_streams.items():
@@ -694,8 +815,8 @@ def main() -> None:
     parser.add_argument("--cookie", default=os.getenv("MLBD_COOKIE", ""), help="Optional Cookie header string")
     args = parser.parse_args()
 
-    session = create_session()
-    base_domain = resolve_active_domain(session, FILTER_PATH, args.cookie)
+    opener = create_opener()
+    base_domain = resolve_active_domain(opener, FILTER_PATH, args.cookie)
 
     initial_existing = load_saved_items(args.output)
     pages_store = {}
@@ -712,13 +833,13 @@ def main() -> None:
 
     while True:
         t0 = time.time()
-        res = scrape_single_page(session, page, base_domain, FILTER_PATH, args.category, args.cookie)
+        res = scrape_single_page(opener, page, base_domain, FILTER_PATH, args.category, args.cookie)
         elapsed = round(time.time() - t0, 2)
 
         if not res["ok"]:
             log(f"[!] Page {page} failed ({res['error']}). Retrying once in 2s...")
             time.sleep(2)
-            res = scrape_single_page(session, page, base_domain, FILTER_PATH, args.category, args.cookie)
+            res = scrape_single_page(opener, page, base_domain, FILTER_PATH, args.category, args.cookie)
             elapsed = round(time.time() - t0, 2)
 
         if not res["ok"]:
