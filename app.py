@@ -27,7 +27,7 @@ FILTER_PATH = "/filter/movies+hindidub"
 DEFAULT_CATEGORY = os.getenv("CATEGORY_LABEL", "Hindi Dubbed")
 OUTPUT_FILE = os.getenv(
     "OUTPUT_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "handa_dub.json"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "handi_dab.json"),
 )
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -138,15 +138,26 @@ def create_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(https_handler, cookie_handler)
 
 
-def build_headers(referer: str = "", is_iframe: bool = False, cookie: str = "") -> dict:
+def build_headers(
+    referer: str = "",
+    is_iframe: bool = False,
+    cookie: str = "",
+    real_user: bool = False,
+) -> dict:
     headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,bn;q=0.8",
         "Accept-Encoding": "gzip, deflate",
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache",
+        "Cache-Control": "max-age=0" if real_user else "no-cache",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        "Sec-CH-UA-Mobile": "?0",
+        "Sec-CH-UA-Platform": '"Windows"',
     }
+    if not real_user:
+        headers["Pragma"] = "no-cache"
+
     if referer:
         headers["Referer"] = referer
 
@@ -158,6 +169,8 @@ def build_headers(referer: str = "", is_iframe: bool = False, cookie: str = "") 
         headers["Sec-Fetch-Dest"] = "document"
         headers["Sec-Fetch-Mode"] = "navigate"
         headers["Sec-Fetch-Site"] = "same-origin" if referer else "none"
+        if real_user:
+            headers["Sec-Fetch-User"] = "?1"
 
     if cookie:
         headers["Cookie"] = cookie
@@ -186,8 +199,12 @@ def http_get(
     is_iframe: bool = False,
     cookie: str = "",
     timeout: int = 25,
+    real_user: bool = False,
 ) -> dict:
-    req = urllib.request.Request(url, headers=build_headers(referer, is_iframe, cookie))
+    req = urllib.request.Request(
+        url,
+        headers=build_headers(referer=referer, is_iframe=is_iframe, cookie=cookie, real_user=real_user),
+    )
     try:
         with opener.open(req, timeout=timeout) as resp:
             code = resp.getcode() or 200
@@ -215,12 +232,20 @@ def http_get(
 
 def probe_media_url(opener: urllib.request.OpenerDirector, url: str, referer: str) -> dict:
     info = {"url": url, "type": "", "size": 0}
+    parsed_ref = urllib.parse.urlparse(referer)
+    origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.netloc else ""
     headers = {
         "User-Agent": USER_AGENT,
         "Referer": referer,
         "Accept": "*/*",
-        "Range": "0-0",
+        "Range": "bytes=0-0",
+        "Sec-Fetch-Dest": "video",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "cross-site",
     }
+    if origin:
+        headers["Origin"] = origin
+
     req = urllib.request.Request(url, headers=headers)
     try:
         with opener.open(req, timeout=15) as resp:
@@ -282,9 +307,10 @@ def find_iframe_src(page_html: str) -> str:
         return ""
 
     patterns = [
-        r'<iframe[^>]+id=["\']mlbdHdFrame["\'][^>]+src=["\']([^"\']+)["\']',
-        r'<iframe[^>]+src=["\']([^"\']+)["\'][^>]+id=["\']mlbdHdFrame["\']',
-        r'<iframe[^>]+src=["\'](\/p\/[^"\']+)["\']',
+        r'<iframe[^>]+id=["\']mlbdHdFrame["\'][^>]+(?:data-src|src)=["\']([^"\']+)["\']',
+        r'<iframe[^>]+(?:data-src|src)=["\']([^"\']+)["\'][^>]+id=["\']mlbdHdFrame["\']',
+        r'<iframe[^>]+(?:data-src|src)=["\']((?:https?://[^"\']+)?/p/[^"\']+)["\']',
+        r'["\']((?:https?://[^"\']+)?/p/[A-Za-z0-9_-]{20,})["\']',
     ]
     for pat in patterns:
         m = re.search(pat, page_html, re.IGNORECASE)
@@ -302,7 +328,7 @@ def extract_and_classify_streams(
     normalized = decode_escapes(iframe_html)
 
     for u in re.findall(r'https?://[^\s"\'<>\\]+/[^\s"\'<>\\]+', normalized, re.IGNORECASE):
-        if re.search(r"workers\.dev|\.m3u8|\.mp4|\.vtt", u, re.IGNORECASE):
+        if re.search(r"workers\.dev|\.m3u8|\.mp4|\.mkv|\.webm|\.vtt|fsl-cdn", u, re.IGNORECASE):
             raw_urls.append(u)
 
     for b64 in re.findall(r'atob\(\s*["\']([A-Za-z0-9+/=_-]{16,})["\']\s*\)', iframe_html):
@@ -318,7 +344,7 @@ def extract_and_classify_streams(
         iframe_html,
     ):
         dec = decode_lcg_xor(b64, seed, int(rounds_str))
-        if dec and re.match(r"^https?://.+\/.+", dec):
+        if dec and re.match(r"^https?://.+/.+", dec):
             raw_urls.append(dec)
 
     seen = set()
@@ -330,16 +356,18 @@ def extract_and_classify_streams(
 
     subtitles = []
     direct_candidates = []
+    has_hls = False
 
     for u in unique_urls:
         if re.search(r"\.vtt(?:$|\?)", u, re.IGNORECASE):
             if u not in subtitles:
                 subtitles.append(u)
         elif re.search(r"/m/[^/\s]+$", u, re.IGNORECASE) or re.search(r"\.m3u8(?:$|\?)", u, re.IGNORECASE):
+            has_hls = True
             continue
         elif re.search(r"/vseg/.+\.jpg(?:$|\?)", u, re.IGNORECASE):
             continue
-        elif re.search(r"/p/[^/\s]+$", u, re.IGNORECASE) or re.search(r"\.mp4(?:$|\?)", u, re.IGNORECASE):
+        elif re.search(r"/p/[^/\s]+$", u, re.IGNORECASE) or re.search(r"\.(?:mp4|mkv|webm)(?:$|\?)", u, re.IGNORECASE):
             if u not in direct_candidates:
                 direct_candidates.append(u)
 
@@ -350,13 +378,12 @@ def extract_and_classify_streams(
         probed = [probe_media_url(opener, cand, iframe_url) for cand in direct_candidates]
 
         video_by_mime = []
-        audio_by_mime = []
         unknown_mime = []
 
         for item in probed:
             ctype = item["type"]
             if ctype.startswith("audio/"):
-                audio_by_mime.append(item)
+                continue
             elif ctype.startswith("video/"):
                 video_by_mime.append(item)
             else:
@@ -376,6 +403,9 @@ def extract_and_classify_streams(
     return {
         "video": video,
         "subtitles": subtitles,
+        "has_hls": has_hls,
+        "candidate_count": len(direct_candidates),
+        "raw_url_count": len(unique_urls),
     }
 
 
@@ -490,7 +520,6 @@ def process_single_movie(
     movie_url: str,
     base_domain: str,
     custom_cookie: str = "",
-    retries: int = 2,
 ) -> dict:
     if not movie_url:
         return item
@@ -499,34 +528,160 @@ def process_single_movie(
     parsed_movie = urllib.parse.urlparse(movie_url)
     movie_host = f"{parsed_movie.scheme}://{parsed_movie.netloc}" if parsed_movie.netloc else base_domain
 
-    for attempt in range(retries + 1):
-        if attempt > 0:
-            time.sleep(1.5 * attempt)
+    movie_opener = create_opener()
+    page_res = http_get(movie_opener, movie_url, referer="", is_iframe=False, cookie=custom_cookie, timeout=25)
+    if not page_res["body"] or page_res["code"] != 200:
+        return current_item
 
-        movie_opener = create_opener()
-        page_res = http_get(movie_opener, movie_url, referer="", is_iframe=False, cookie=custom_cookie, timeout=25)
-        if not page_res["body"] or page_res["code"] != 200:
+    current_item = parse_detail_metadata(page_res["body"], current_item)
+    iframe_src = find_iframe_src(page_res["body"])
+    if not iframe_src:
+        return current_item
+
+    iframe_url = iframe_src if iframe_src.startswith("http") else f"{movie_host}{iframe_src}"
+    iframe_res = http_get(movie_opener, iframe_url, referer=movie_url, is_iframe=True, cookie=custom_cookie, timeout=25)
+    if not iframe_res["body"] or iframe_res["code"] != 200:
+        return current_item
+
+    stream_data = extract_and_classify_streams(movie_opener, iframe_res["body"], iframe_url)
+    if stream_data["subtitles"]:
+        current_item["subtitles"] = stream_data["subtitles"]
+    if stream_data["video"]:
+        current_item["streamUrl"] = stream_data["video"]
+        current_item["downUrl"] = stream_data["video"]
+
+    return current_item
+
+
+def extract_html_title(raw_html: str) -> str:
+    m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()[:100]
+
+
+def fetch_as_real_user(
+    item: dict,
+    movie_url: str,
+    listing_url: str,
+    base_domain: str,
+    custom_cookie: str = "",
+) -> tuple:
+    """
+    Simulates a single real user browsing session:
+    1. Visits the listing/category page first to receive natural session cookies.
+    2. Navigates to the movie detail page with full Sec-CH-UA + Referer headers.
+    3. Loads the embedded /p/<token> player iframe with iframe fetch headers.
+    4. Decodes and probes direct video links.
+    Returns (updated_item, failure_reason_or_empty_str).
+    """
+    if not movie_url:
+        return item, "Missing movie detail URL on card"
+
+    current_item = dict(item)
+    parsed_movie = urllib.parse.urlparse(movie_url)
+    movie_path = parsed_movie.path or ""
+    if parsed_movie.query:
+        movie_path += "?" + parsed_movie.query
+
+    candidate_domains = [base_domain] + [d for d in FALLBACK_DOMAINS if d != base_domain]
+    last_reason = "Unknown error"
+
+    for domain in candidate_domains:
+        target_movie_url = f"{domain}{movie_path}" if movie_path.startswith("/") else movie_url
+        target_list_url = listing_url if listing_url.startswith(domain) else f"{domain}{FILTER_PATH}"
+
+        user_opener = create_opener()
+
+        # Step 1: Visit category/listing page like a real user to warm up session & cookies
+        http_get(
+            user_opener,
+            target_list_url,
+            referer=f"{domain}/",
+            is_iframe=False,
+            cookie=custom_cookie,
+            timeout=25,
+            real_user=True,
+        )
+        time.sleep(1.2)
+
+        # Step 2: Click/navigate into the movie detail page
+        page_res = http_get(
+            user_opener,
+            target_movie_url,
+            referer=target_list_url,
+            is_iframe=False,
+            cookie=custom_cookie,
+            timeout=25,
+            real_user=True,
+        )
+
+        if page_res["code"] != 200 or not page_res["body"]:
+            err_detail = f" ({page_res['error']})" if page_res["error"] else ""
+            last_reason = f"Movie page failed on {domain} -> HTTP {page_res['code']}{err_detail}"
+            time.sleep(1.0)
             continue
 
         current_item = parse_detail_metadata(page_res["body"], current_item)
+
+        # Step 3: Locate player iframe inside movie detail page
         iframe_src = find_iframe_src(page_res["body"])
         if not iframe_src:
+            page_title = extract_html_title(page_res["body"])
+            is_upcoming = bool(re.search(r"upcoming|coming\s*soon|trailer\s*only", page_res["body"], re.IGNORECASE))
+            if is_upcoming:
+                last_reason = f"No player iframe found on {domain} (Upcoming / No stream uploaded yet; page title: '{page_title}')"
+            else:
+                last_reason = f"No player iframe (#mlbdHdFrame or /p/) found in HTML on {domain} (len={len(page_res['body'])}, title='{page_title}')"
+            time.sleep(1.0)
             continue
 
-        iframe_url = iframe_src if iframe_src.startswith("http") else f"{movie_host}{iframe_src}"
-        iframe_res = http_get(movie_opener, iframe_url, referer=movie_url, is_iframe=True, cookie=custom_cookie, timeout=25)
-        if not iframe_res["body"] or iframe_res["code"] != 200:
+        time.sleep(1.0)
+
+        # Step 4: Load the player iframe as a browser iframe request
+        iframe_url = iframe_src if iframe_src.startswith("http") else f"{domain}{iframe_src}"
+        iframe_res = http_get(
+            user_opener,
+            iframe_url,
+            referer=target_movie_url,
+            is_iframe=True,
+            cookie=custom_cookie,
+            timeout=25,
+            real_user=True,
+        )
+
+        if iframe_res["code"] != 200 or not iframe_res["body"]:
+            err_detail = f" ({iframe_res['error']})" if iframe_res["error"] else ""
+            last_reason = f"Player iframe failed on {domain} -> HTTP {iframe_res['code']}{err_detail} [iframe={iframe_url}]"
+            time.sleep(1.0)
             continue
 
-        stream_data = extract_and_classify_streams(movie_opener, iframe_res["body"], iframe_url)
+        # Step 5: Decode and classify stream links inside iframe
+        stream_data = extract_and_classify_streams(user_opener, iframe_res["body"], iframe_url)
         if stream_data["subtitles"]:
             current_item["subtitles"] = stream_data["subtitles"]
+
         if stream_data["video"]:
             current_item["streamUrl"] = stream_data["video"]
             current_item["downUrl"] = stream_data["video"]
-            return current_item
+            return current_item, ""
 
-    return current_item
+        if stream_data["has_hls"] and stream_data["candidate_count"] == 0:
+            last_reason = (
+                f"Iframe loaded on {domain} (len={len(iframe_res['body'])}) but only HLS/m3u8 stream exists "
+                f"(no direct MP4/fsl-cdn link available)"
+            )
+            # No need to try other mirrors if the player genuinely only has HLS
+            break
+        else:
+            snippet = re.sub(r"\s+", " ", iframe_res["body"]).strip()[:180]
+            last_reason = (
+                f"Iframe loaded on {domain} (len={len(iframe_res['body'])}) but 0 direct video URLs decoded "
+                f"(raw_urls={stream_data['raw_url_count']}) | snippet: {snippet}"
+            )
+            time.sleep(1.0)
+
+    return current_item, last_reason
 
 
 def detect_total_pages(page_html: str, current_page: int) -> int:
@@ -587,29 +742,29 @@ def load_saved_items(file_path: str) -> list:
         return []
 
 
-def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str, start_page: int = 1) -> int:
+def save_ordered_pages(
+    pages_store: dict,
+    initial_existing: list,
+    file_path: str,
+    start_page: int = 1,
+    excluded_ids: set = None,
+) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-
-    existing_map = {}
-    for row in initial_existing:
-        if isinstance(row, dict) and "id" in row:
-            existing_map[str(row["id"])] = row
+    excluded_ids = excluded_ids or set()
 
     ordered_scraped = []
     scraped_ids = set()
 
     for page_num in sorted(pages_store.keys()):
         for row in pages_store[page_num]:
-            if isinstance(row, dict) and "id" in row:
-                row_id = str(row["id"])
-                if not row.get("streamUrl") and row_id in existing_map and existing_map[row_id].get("streamUrl"):
-                    row["streamUrl"] = existing_map[row_id]["streamUrl"]
-                    row["downUrl"] = existing_map[row_id].get("downUrl") or existing_map[row_id]["streamUrl"]
-                    if not row.get("subtitles") and existing_map[row_id].get("subtitles"):
-                        row["subtitles"] = existing_map[row_id]["subtitles"]
-                if row_id not in scraped_ids:
-                    scraped_ids.add(row_id)
-                    ordered_scraped.append(row)
+            if not isinstance(row, dict) or "id" not in row:
+                continue
+            row_id = str(row["id"])
+            if row_id in excluded_ids or not row.get("streamUrl"):
+                continue
+            if row_id not in scraped_ids:
+                scraped_ids.add(row_id)
+                ordered_scraped.append(row)
 
     final_list = []
     seen_ids = set()
@@ -620,11 +775,14 @@ def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str
         prefix_limit = (start_page - 1) * per_page
 
         for row in initial_existing[:prefix_limit]:
-            if isinstance(row, dict) and "id" in row:
-                row_id = str(row["id"])
-                if row_id not in scraped_ids and row_id not in seen_ids:
-                    seen_ids.add(row_id)
-                    final_list.append(row)
+            if not isinstance(row, dict) or "id" not in row:
+                continue
+            row_id = str(row["id"])
+            if row_id in excluded_ids or not row.get("streamUrl"):
+                continue
+            if row_id not in scraped_ids and row_id not in seen_ids:
+                seen_ids.add(row_id)
+                final_list.append(row)
 
         for row in ordered_scraped:
             row_id = str(row["id"])
@@ -633,11 +791,14 @@ def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str
                 final_list.append(row)
 
         for row in initial_existing[prefix_limit:]:
-            if isinstance(row, dict) and "id" in row:
-                row_id = str(row["id"])
-                if row_id not in seen_ids:
-                    seen_ids.add(row_id)
-                    final_list.append(row)
+            if not isinstance(row, dict) or "id" not in row:
+                continue
+            row_id = str(row["id"])
+            if row_id in excluded_ids or not row.get("streamUrl"):
+                continue
+            if row_id not in seen_ids:
+                seen_ids.add(row_id)
+                final_list.append(row)
     else:
         for row in ordered_scraped:
             row_id = str(row["id"])
@@ -646,11 +807,14 @@ def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str
                 final_list.append(row)
 
         for row in initial_existing:
-            if isinstance(row, dict) and "id" in row:
-                row_id = str(row["id"])
-                if row_id not in seen_ids:
-                    seen_ids.add(row_id)
-                    final_list.append(row)
+            if not isinstance(row, dict) or "id" not in row:
+                continue
+            row_id = str(row["id"])
+            if row_id in excluded_ids or not row.get("streamUrl"):
+                continue
+            if row_id not in seen_ids:
+                seen_ids.add(row_id)
+                final_list.append(row)
 
     tmp_path = file_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -672,7 +836,15 @@ def scrape_single_page(
     list_res = {"body": "", "code": 0, "error": ""}
     for attempt in range(3):
         list_opener = create_opener()
-        list_res = http_get(list_opener, target_url, referer=f"{base_domain}/", is_iframe=False, cookie=custom_cookie, timeout=25)
+        list_res = http_get(
+            list_opener,
+            target_url,
+            referer=f"{base_domain}/",
+            is_iframe=False,
+            cookie=custom_cookie,
+            timeout=25,
+            real_user=True,
+        )
         if list_res["body"] and list_res["code"] == 200:
             break
         if list_res["code"] == 404:
@@ -685,7 +857,9 @@ def scrape_single_page(
             "code": 404,
             "page": page,
             "total_pages": max(1, page - 1),
+            "raw_count": 0,
             "items": [],
+            "failed_ids": set(),
             "with_stream": 0,
             "error": "",
         }
@@ -697,7 +871,9 @@ def scrape_single_page(
             "code": list_res["code"],
             "page": page,
             "total_pages": page,
+            "raw_count": 0,
             "items": [],
+            "failed_ids": set(),
             "with_stream": 0,
             "error": err_msg,
         }
@@ -774,17 +950,21 @@ def scrape_single_page(
             },
         })
 
-    if not items:
+    raw_count = len(items)
+    if raw_count == 0:
         return {
             "ok": True,
             "code": 200,
             "page": page,
             "total_pages": max(1, page - 1),
+            "raw_count": 0,
             "items": [],
+            "failed_ids": set(),
             "with_stream": 0,
             "error": "",
         }
 
+    # First pass: parallel fetch for speed
     with ThreadPoolExecutor(max_workers=3) as executor:
         future_to_idx = {
             executor.submit(
@@ -793,9 +973,8 @@ def scrape_single_page(
                 movie_links[idx],
                 base_domain,
                 custom_cookie,
-                2,
             ): idx
-            for idx in range(len(items))
+            for idx in range(raw_count)
         }
         for future in as_completed(future_to_idx):
             idx = future_to_idx[future]
@@ -804,28 +983,45 @@ def scrape_single_page(
             except Exception:
                 pass
 
-    missing_indices = [idx for idx, it in enumerate(items) if not it.get("streamUrl") and movie_links.get(idx)]
+    # Second pass: single real-user sequential fallback for any movie missing streamUrl
+    missing_indices = [idx for idx, it in enumerate(items) if not it.get("streamUrl")]
     if missing_indices:
-        time.sleep(2.0)
+        log(f"    [~] Page {page}: {len(missing_indices)} movies missed stream in batch pass. Retrying 1-by-1 as real user...")
         for idx in missing_indices:
-            items[idx] = process_single_movie(
+            movie_url = movie_links.get(idx, "")
+            updated_item, fail_reason = fetch_as_real_user(
                 items[idx],
-                movie_links[idx],
+                movie_url,
+                target_url,
                 base_domain,
                 custom_cookie,
-                2,
             )
-            time.sleep(0.6)
+            items[idx] = updated_item
+            if updated_item.get("streamUrl"):
+                log(f"    [+] Recovered (Real-User): {updated_item['title']}")
+            else:
+                log(
+                    f"    [!] SKIPPED (Not saved to JSON): {updated_item['title']} | "
+                    f"URL: {movie_url} | Reason: {fail_reason}"
+                )
 
-    with_stream = sum(1 for it in items if it.get("streamUrl"))
+    valid_items = []
+    failed_ids = set()
+    for it in items:
+        if it.get("streamUrl"):
+            valid_items.append(it)
+        else:
+            failed_ids.add(str(it["id"]))
 
     return {
         "ok": True,
         "code": 200,
         "page": page,
         "total_pages": total_pages,
-        "items": items,
-        "with_stream": with_stream,
+        "raw_count": raw_count,
+        "items": valid_items,
+        "failed_ids": failed_ids,
+        "with_stream": len(valid_items),
         "error": "",
     }
 
@@ -844,6 +1040,7 @@ def main() -> None:
 
     initial_existing = load_saved_items(args.output)
     pages_store = {}
+    all_failed_ids = set()
 
     start_page = max(1, args.start)
     page = start_page
@@ -877,17 +1074,23 @@ def main() -> None:
                 break
         else:
             consecutive_errors = 0
-            count = len(res["items"])
-            if count == 0:
+            if res["raw_count"] == 0:
                 log(f"[✓] Page {page}: 0 items found. Reached end of list.")
                 break
 
             pages_store[page] = res["items"]
-            total_saved = save_ordered_pages(pages_store, initial_existing, args.output, start_page)
+            all_failed_ids.update(res["failed_ids"])
+            total_saved = save_ordered_pages(
+                pages_store,
+                initial_existing,
+                args.output,
+                start_page=start_page,
+                excluded_ids=all_failed_ids,
+            )
             total_label = res["total_pages"] if res["total_pages"] > page else "?"
             log(
-                f"[✓] Page {page}/{total_label} | Movies: {count} | "
-                f"Streams: {res['with_stream']} | Total Saved: {total_saved} | Time: {elapsed}s"
+                f"[✓] Page {page}/{total_label} | Movies: {res['raw_count']} | "
+                f"Saved Streams: {res['with_stream']} | Total Saved: {total_saved} | Time: {elapsed}s"
             )
 
             if end_page > 0 and page >= end_page:
