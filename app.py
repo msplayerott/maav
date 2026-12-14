@@ -2,7 +2,6 @@ import argparse
 import base64
 import gzip
 import html
-import http.cookiejar
 import json
 import os
 import re
@@ -25,7 +24,7 @@ FILTER_PATH = "/filter/movies+hindidub"
 DEFAULT_CATEGORY = os.getenv("CATEGORY_LABEL", "Hindi Dubbed")
 OUTPUT_FILE = os.getenv(
     "OUTPUT_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "handi_dab.json"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "hindidub_movies.json"),
 )
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -130,10 +129,8 @@ def parse_html(raw_html: str) -> MiniNode:
 
 
 def create_opener() -> urllib.request.OpenerDirector:
-    cj = http.cookiejar.CookieJar()
     https_handler = urllib.request.HTTPSHandler(context=SSL_CONTEXT)
-    cookie_handler = urllib.request.HTTPCookieProcessor(cj)
-    return urllib.request.build_opener(https_handler, cookie_handler)
+    return urllib.request.build_opener(https_handler)
 
 
 def build_headers(referer: str = "", dest: str = "document", site: str = "same-origin", cookie: str = "") -> dict:
@@ -176,7 +173,7 @@ def fetch_single(
     referer: str = "",
     dest: str = "document",
     cookie: str = "",
-    timeout: int = 20,
+    timeout: int = 22,
 ) -> dict:
     req = urllib.request.Request(url, headers=build_headers(referer, dest, "same-origin", cookie))
     try:
@@ -208,38 +205,43 @@ def fetch_batch(
     opener: urllib.request.OpenerDirector,
     requests_map: dict,
     dest: str = "document",
-    max_workers: int = 5,
+    max_workers: int = 3,
     cookie: str = "",
 ) -> dict:
     if not requests_map:
         return {}
 
     results = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_key = {
-            executor.submit(
-                fetch_single,
-                opener,
-                req["url"],
-                req.get("referer", ""),
-                dest,
-                cookie,
-                20,
-            ): key
-            for key, req in requests_map.items()
-        }
-        for future in as_completed(future_to_key):
-            key = future_to_key[future]
-            try:
-                res = future.result()
-                results[key] = res["body"]
-            except Exception:
-                results[key] = ""
+    items_list = list(requests_map.items())
+
+    for i in range(0, len(items_list), max_workers):
+        chunk = dict(items_list[i : i + max_workers])
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_key = {
+                executor.submit(
+                    fetch_single,
+                    opener,
+                    req["url"],
+                    req.get("referer", ""),
+                    dest,
+                    cookie,
+                    22,
+                ): key
+                for key, req in chunk.items()
+            }
+            for future in as_completed(future_to_key):
+                key = future_to_key[future]
+                try:
+                    res = future.result()
+                    results[key] = res["body"]
+                except Exception:
+                    results[key] = ""
+        time.sleep(0.2)
 
     for key, req in requests_map.items():
         if not results.get(key):
-            time.sleep(0.4)
-            retry = fetch_single(opener, req["url"], req.get("referer", ""), dest, cookie, 20)
+            time.sleep(0.5)
+            retry = fetch_single(opener, req["url"], req.get("referer", ""), dest, cookie, 22)
             results[key] = retry["body"]
 
     return results
@@ -274,22 +276,28 @@ def probe_single_item(opener: urllib.request.OpenerDirector, url: str, referer: 
     return info
 
 
-def probe_batch(opener: urllib.request.OpenerDirector, requests_map: dict, max_workers: int = 6) -> dict:
+def probe_batch(opener: urllib.request.OpenerDirector, requests_map: dict, max_workers: int = 4) -> dict:
     if not requests_map:
         return {}
 
     meta = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_key = {
-            executor.submit(probe_single_item, opener, req["url"], req.get("referer", "")): key
-            for key, req in requests_map.items()
-        }
-        for future in as_completed(future_to_key):
-            key = future_to_key[future]
-            try:
-                meta[key] = future.result()
-            except Exception:
-                meta[key] = {"url": requests_map[key]["url"], "type": "", "size": 0}
+    items_list = list(requests_map.items())
+
+    for i in range(0, len(items_list), max_workers):
+        chunk = dict(items_list[i : i + max_workers])
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_key = {
+                executor.submit(probe_single_item, opener, req["url"], req.get("referer", "")): key
+                for key, req in chunk.items()
+            }
+            for future in as_completed(future_to_key):
+                key = future_to_key[future]
+                try:
+                    meta[key] = future.result()
+                except Exception:
+                    meta[key] = {"url": chunk[key]["url"], "type": "", "size": 0}
+        time.sleep(0.15)
+
     return meta
 
 
@@ -522,7 +530,7 @@ def detect_total_pages(page_html: str, current_page: int) -> int:
 
     for num_str in re.findall(r"/page/(\d+)", page_html, re.IGNORECASE):
         n = int(num_str)
-        if n > max_page:
+        if max_page < n < 5000:
             max_page = n
 
     m_jump = re.search(
@@ -532,7 +540,7 @@ def detect_total_pages(page_html: str, current_page: int) -> int:
     )
     if m_jump:
         n = int(m_jump.group(1))
-        if n > max_page:
+        if max_page < n < 5000:
             max_page = n
 
     m_of = re.search(r"of\s*(?:<[^>]+>)*\s*(\d+)", page_html, re.IGNORECASE)
@@ -571,6 +579,11 @@ def load_saved_items(file_path: str) -> list:
 def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str, start_page: int = 1) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
 
+    existing_map = {}
+    for row in initial_existing:
+        if isinstance(row, dict) and "id" in row:
+            existing_map[str(row["id"])] = row
+
     ordered_scraped = []
     scraped_ids = set()
 
@@ -578,6 +591,11 @@ def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str
         for row in pages_store[page_num]:
             if isinstance(row, dict) and "id" in row:
                 row_id = str(row["id"])
+                if not row.get("streamUrl") and row_id in existing_map and existing_map[row_id].get("streamUrl"):
+                    row["streamUrl"] = existing_map[row_id]["streamUrl"]
+                    row["downUrl"] = existing_map[row_id].get("downUrl") or existing_map[row_id]["streamUrl"]
+                    if not row.get("subtitles") and existing_map[row_id].get("subtitles"):
+                        row["subtitles"] = existing_map[row_id]["subtitles"]
                 if row_id not in scraped_ids:
                     scraped_ids.add(row_id)
                     ordered_scraped.append(row)
@@ -642,16 +660,18 @@ def scrape_single_page(
     target_url = f"{base_domain}{filter_path}/page/{page}" if page > 1 else f"{base_domain}{filter_path}"
 
     list_res = {"body": "", "code": 0, "error": ""}
-    for _ in range(2):
-        list_res = fetch_single(opener, target_url, f"{base_domain}/", "document", custom_cookie, 20)
+    for attempt in range(2):
+        list_res = fetch_single(opener, target_url, f"{base_domain}/", "document", custom_cookie, 22)
         if list_res["body"] and list_res["code"] == 200:
             break
-        time.sleep(0.8)
+        if attempt == 0:
+            time.sleep(3.0 if list_res["code"] in (400, 403, 429) else 1.0)
 
     if not list_res["body"] or list_res["code"] != 200:
         err_msg = f"HTTP {list_res['code']}" + (f" - {list_res['error']}" if list_res["error"] else "")
         return {
             "ok": False,
+            "code": list_res["code"],
             "page": page,
             "total_pages": page,
             "items": [],
@@ -734,6 +754,7 @@ def scrape_single_page(
     if not items:
         return {
             "ok": True,
+            "code": 200,
             "page": page,
             "total_pages": page,
             "items": [],
@@ -746,7 +767,7 @@ def scrape_single_page(
         for idx, link in movie_links.items()
         if link
     }
-    movie_pages = fetch_batch(opener, movie_requests, dest="document", max_workers=5, cookie=custom_cookie)
+    movie_pages = fetch_batch(opener, movie_requests, dest="document", max_workers=3, cookie=custom_cookie)
 
     iframe_urls = {}
     iframe_requests = {}
@@ -761,7 +782,7 @@ def scrape_single_page(
                 "referer": movie_links[idx],
             }
 
-    iframe_pages = fetch_batch(opener, iframe_requests, dest="iframe", max_workers=5, cookie=custom_cookie)
+    iframe_pages = fetch_batch(opener, iframe_requests, dest="iframe", max_workers=3, cookie=custom_cookie)
 
     parsed_streams = {}
     probe_requests = {}
@@ -778,7 +799,7 @@ def scrape_single_page(
                     "referer": iframe_urls.get(idx, f"{base_domain}/"),
                 }
 
-    probed_results = probe_batch(opener, probe_requests, max_workers=6)
+    probed_results = probe_batch(opener, probe_requests, max_workers=4)
 
     with_stream = 0
     for idx, parsed in parsed_streams.items():
@@ -797,6 +818,7 @@ def scrape_single_page(
 
     return {
         "ok": True,
+        "code": 200,
         "page": page,
         "total_pages": total_pages,
         "items": items,
@@ -809,7 +831,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="MovieLinkBD GitHub Actions Stream Extractor")
     parser.add_argument("--start", type=int, default=int(os.getenv("START_PAGE", "1")), help="Start page")
     parser.add_argument("--end", type=int, default=int(os.getenv("END_PAGE", "0")), help="End page (0 = all pages)")
-    parser.add_argument("--delay", type=float, default=float(os.getenv("DELAY_SEC", "2.5")), help="Delay between pages in seconds")
+    parser.add_argument("--delay", type=float, default=float(os.getenv("DELAY_SEC", "3.5")), help="Delay between pages in seconds")
     parser.add_argument("--category", default=DEFAULT_CATEGORY, help="Category label in JSON")
     parser.add_argument("--output", default=OUTPUT_FILE, help="Output JSON file path")
     parser.add_argument("--cookie", default=os.getenv("MLBD_COOKIE", ""), help="Optional Cookie header string")
@@ -824,7 +846,7 @@ def main() -> None:
     start_page = max(1, args.start)
     page = start_page
     end_page = max(0, args.end)
-    delay_sec = max(0.5, args.delay)
+    delay_sec = max(1.0, args.delay)
     consecutive_errors = 0
 
     log(f"[*] Target Output File: {args.output}")
@@ -837,8 +859,21 @@ def main() -> None:
         elapsed = round(time.time() - t0, 2)
 
         if not res["ok"]:
-            log(f"[!] Page {page} failed ({res['error']}). Retrying once in 2s...")
-            time.sleep(2)
+            if page > 1 and res["code"] == 400:
+                alt_domain = resolve_active_domain(opener, FILTER_PATH, args.cookie)
+                if alt_domain != base_domain:
+                    base_domain = alt_domain
+                    res = scrape_single_page(opener, page, base_domain, FILTER_PATH, args.category, args.cookie)
+                    elapsed = round(time.time() - t0, 2)
+
+        if not res["ok"]:
+            if page > 1 and res["code"] == 400:
+                log(f"[✓] Page {page} returned HTTP 400 (end of available pages). Stopping cleanly.")
+                break
+
+            log(f"[!] Page {page} failed ({res['error']}). Cooling down 8s and retrying...")
+            time.sleep(8)
+            opener = create_opener()
             res = scrape_single_page(opener, page, base_domain, FILTER_PATH, args.category, args.cookie)
             elapsed = round(time.time() - t0, 2)
 
@@ -857,13 +892,14 @@ def main() -> None:
 
             pages_store[page] = res["items"]
             total_saved = save_ordered_pages(pages_store, initial_existing, args.output, start_page)
+            total_label = res["total_pages"] if res["total_pages"] > page else "?"
             log(
-                f"[✓] Page {page}/{res['total_pages']} | Movies: {count} | "
+                f"[✓] Page {page}/{total_label} | Movies: {count} | "
                 f"Streams: {res['with_stream']} | Total Saved: {total_saved} | Time: {elapsed}s"
             )
 
-            if (end_page > 0 and page >= end_page) or (res["total_pages"] > 0 and page >= res["total_pages"]):
-                log("[✓] All target pages completed!")
+            if end_page > 0 and page >= end_page:
+                log("[✓] Target end page completed!")
                 break
 
         page += 1
