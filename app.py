@@ -2,6 +2,7 @@ import argparse
 import base64
 import gzip
 import html
+import http.cookiejar
 import json
 import os
 import re
@@ -19,17 +20,19 @@ FALLBACK_DOMAINS = [
     "https://rdza2j.movielinkbd.cx",
     "https://movielinkbd.tv",
     "https://movielinkbd.one",
+    "https://movielinkbd.work",
+    "https://movielinkbd.shop",
 ]
 FILTER_PATH = "/filter/movies+hindidub"
 DEFAULT_CATEGORY = os.getenv("CATEGORY_LABEL", "Hindi Dubbed")
 OUTPUT_FILE = os.getenv(
     "OUTPUT_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "hindidub_movies.json"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "handa_dub.json"),
 )
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/158.0.0.0 Safari/537.36"
+    "Chrome/131.0.0.0 Safari/537.36"
 )
 
 VOID_TAGS = {
@@ -129,24 +132,33 @@ def parse_html(raw_html: str) -> MiniNode:
 
 
 def create_opener() -> urllib.request.OpenerDirector:
+    cj = http.cookiejar.CookieJar()
     https_handler = urllib.request.HTTPSHandler(context=SSL_CONTEXT)
-    return urllib.request.build_opener(https_handler)
+    cookie_handler = urllib.request.HTTPCookieProcessor(cj)
+    return urllib.request.build_opener(https_handler, cookie_handler)
 
 
-def build_headers(referer: str = "", dest: str = "document", site: str = "same-origin", cookie: str = "") -> dict:
+def build_headers(referer: str = "", is_iframe: bool = False, cookie: str = "") -> dict:
     headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9,bn;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": "gzip, deflate",
         "Cache-Control": "no-cache",
         "Pragma": "no-cache",
-        "Sec-Fetch-Dest": dest,
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": site,
     }
     if referer:
         headers["Referer"] = referer
+
+    if is_iframe:
+        headers["Sec-Fetch-Dest"] = "iframe"
+        headers["Sec-Fetch-Mode"] = "navigate"
+        headers["Sec-Fetch-Site"] = "same-origin"
+    else:
+        headers["Sec-Fetch-Dest"] = "document"
+        headers["Sec-Fetch-Mode"] = "navigate"
+        headers["Sec-Fetch-Site"] = "same-origin" if referer else "none"
+
     if cookie:
         headers["Cookie"] = cookie
     return headers
@@ -167,15 +179,15 @@ def decode_response_bytes(raw: bytes, encoding: str) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def fetch_single(
+def http_get(
     opener: urllib.request.OpenerDirector,
     url: str,
     referer: str = "",
-    dest: str = "document",
+    is_iframe: bool = False,
     cookie: str = "",
-    timeout: int = 22,
+    timeout: int = 25,
 ) -> dict:
-    req = urllib.request.Request(url, headers=build_headers(referer, dest, "same-origin", cookie))
+    req = urllib.request.Request(url, headers=build_headers(referer, is_iframe, cookie))
     try:
         with opener.open(req, timeout=timeout) as resp:
             code = resp.getcode() or 200
@@ -183,71 +195,25 @@ def fetch_single(
             encoding = resp.headers.get("Content-Encoding", "")
             body = decode_response_bytes(raw, encoding)
             return {
-                "body": body,
                 "code": code,
+                "body": body,
                 "error": "",
             }
     except urllib.error.HTTPError as exc:
         return {
-            "body": "",
             "code": exc.code,
+            "body": "",
             "error": str(exc.reason),
         }
     except Exception as exc:
         return {
-            "body": "",
             "code": 0,
+            "body": "",
             "error": str(exc),
         }
 
 
-def fetch_batch(
-    opener: urllib.request.OpenerDirector,
-    requests_map: dict,
-    dest: str = "document",
-    max_workers: int = 3,
-    cookie: str = "",
-) -> dict:
-    if not requests_map:
-        return {}
-
-    results = {}
-    items_list = list(requests_map.items())
-
-    for i in range(0, len(items_list), max_workers):
-        chunk = dict(items_list[i : i + max_workers])
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_key = {
-                executor.submit(
-                    fetch_single,
-                    opener,
-                    req["url"],
-                    req.get("referer", ""),
-                    dest,
-                    cookie,
-                    22,
-                ): key
-                for key, req in chunk.items()
-            }
-            for future in as_completed(future_to_key):
-                key = future_to_key[future]
-                try:
-                    res = future.result()
-                    results[key] = res["body"]
-                except Exception:
-                    results[key] = ""
-        time.sleep(0.2)
-
-    for key, req in requests_map.items():
-        if not results.get(key):
-            time.sleep(0.5)
-            retry = fetch_single(opener, req["url"], req.get("referer", ""), dest, cookie, 22)
-            results[key] = retry["body"]
-
-    return results
-
-
-def probe_single_item(opener: urllib.request.OpenerDirector, url: str, referer: str = "") -> dict:
+def probe_media_url(opener: urllib.request.OpenerDirector, url: str, referer: str) -> dict:
     info = {"url": url, "type": "", "size": 0}
     headers = {
         "User-Agent": USER_AGENT,
@@ -257,7 +223,7 @@ def probe_single_item(opener: urllib.request.OpenerDirector, url: str, referer: 
     }
     req = urllib.request.Request(url, headers=headers)
     try:
-        with opener.open(req, timeout=12) as resp:
+        with opener.open(req, timeout=15) as resp:
             ctype = resp.headers.get("Content-Type", "")
             if ctype:
                 info["type"] = ctype.strip().lower()
@@ -276,29 +242,15 @@ def probe_single_item(opener: urllib.request.OpenerDirector, url: str, referer: 
     return info
 
 
-def probe_batch(opener: urllib.request.OpenerDirector, requests_map: dict, max_workers: int = 4) -> dict:
-    if not requests_map:
-        return {}
-
-    meta = {}
-    items_list = list(requests_map.items())
-
-    for i in range(0, len(items_list), max_workers):
-        chunk = dict(items_list[i : i + max_workers])
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_key = {
-                executor.submit(probe_single_item, opener, req["url"], req.get("referer", "")): key
-                for key, req in chunk.items()
-            }
-            for future in as_completed(future_to_key):
-                key = future_to_key[future]
-                try:
-                    meta[key] = future.result()
-                except Exception:
-                    meta[key] = {"url": chunk[key]["url"], "type": "", "size": 0}
-        time.sleep(0.15)
-
-    return meta
+def safe_b64decode(b64_str: str) -> bytes:
+    cleaned = re.sub(r"\s+", "", b64_str)
+    pad = len(cleaned) % 4
+    if pad:
+        cleaned += "=" * (4 - pad)
+    try:
+        return base64.b64decode(cleaned)
+    except Exception:
+        return b""
 
 
 def decode_lcg_xor(b64_str: str, hex_seed: str, rounds: int = 300) -> str:
@@ -307,7 +259,9 @@ def decode_lcg_xor(b64_str: str, hex_seed: str, rounds: int = 300) -> str:
         for _ in range(rounds):
             x = (x * 1103515245 + 12345) & 0xFFFFFFFF
 
-        raw = base64.b64decode(b64_str)
+        raw = safe_b64decode(b64_str)
+        if not raw:
+            return ""
         out = bytearray()
         for b in raw:
             x = (x * 1103515245 + 12345) & 0xFFFFFFFF
@@ -339,7 +293,11 @@ def find_iframe_src(page_html: str) -> str:
     return ""
 
 
-def parse_iframe_candidates(iframe_html: str) -> dict:
+def extract_and_classify_streams(
+    opener: urllib.request.OpenerDirector,
+    iframe_html: str,
+    iframe_url: str,
+) -> dict:
     raw_urls = []
     normalized = decode_escapes(iframe_html)
 
@@ -347,21 +305,20 @@ def parse_iframe_candidates(iframe_html: str) -> dict:
         if re.search(r"workers\.dev|\.m3u8|\.mp4|\.vtt", u, re.IGNORECASE):
             raw_urls.append(u)
 
-    for b64 in re.findall(r'atob\(\s*["\']([A-Za-z0-9+/=]{16,})["\']\s*\)', iframe_html):
-        try:
-            decoded = base64.b64decode(b64).decode("utf-8", errors="ignore")
+    for b64 in re.findall(r'atob\(\s*["\']([A-Za-z0-9+/=_-]{16,})["\']\s*\)', iframe_html):
+        raw_bytes = safe_b64decode(b64)
+        if raw_bytes:
+            decoded = raw_bytes.decode("utf-8", errors="ignore")
             clean = decode_escapes(decoded)
-            for u in re.findall(r'https?://[^\s"\'<>\\]+/[^\s"\'<>\\]+', clean, re.IGNORECASE):
+            for u in re.findall(r'https?://[^\s"\'<>\\]+', clean, re.IGNORECASE):
                 raw_urls.append(u)
-        except Exception:
-            pass
 
     for b64, seed, rounds_str in re.findall(
-        r'["\']([A-Za-z0-9+/=]{24,})["\']\s*,\s*["\']([0-9a-fA-F]{6,8})["\']\s*,\s*(\d+)',
+        r'["\']([A-Za-z0-9+/=_-]{24,})["\']\s*,\s*["\']([0-9a-fA-F]{6,8})["\']\s*,\s*(\d+)',
         iframe_html,
     ):
         dec = decode_lcg_xor(b64, seed, int(rounds_str))
-        if dec and re.match(r"^https?://.+/.+", dec):
+        if dec and re.match(r"^https?://.+\/.+", dec):
             raw_urls.append(dec)
 
     seen = set()
@@ -378,45 +335,48 @@ def parse_iframe_candidates(iframe_html: str) -> dict:
         if re.search(r"\.vtt(?:$|\?)", u, re.IGNORECASE):
             if u not in subtitles:
                 subtitles.append(u)
-        elif re.search(r"/m/[^/\s]+$", u, re.IGNORECASE) or re.search(r"/vseg/.+\.jpg(?:$|\?)", u, re.IGNORECASE):
+        elif re.search(r"/m/[^/\s]+$", u, re.IGNORECASE) or re.search(r"\.m3u8(?:$|\?)", u, re.IGNORECASE):
+            continue
+        elif re.search(r"/vseg/.+\.jpg(?:$|\?)", u, re.IGNORECASE):
             continue
         elif re.search(r"/p/[^/\s]+$", u, re.IGNORECASE) or re.search(r"\.mp4(?:$|\?)", u, re.IGNORECASE):
             if u not in direct_candidates:
                 direct_candidates.append(u)
 
+    video = ""
+    if len(direct_candidates) == 1:
+        video = direct_candidates[0]
+    elif len(direct_candidates) > 1:
+        probed = [probe_media_url(opener, cand, iframe_url) for cand in direct_candidates]
+
+        video_by_mime = []
+        audio_by_mime = []
+        unknown_mime = []
+
+        for item in probed:
+            ctype = item["type"]
+            if ctype.startswith("audio/"):
+                audio_by_mime.append(item)
+            elif ctype.startswith("video/"):
+                video_by_mime.append(item)
+            else:
+                unknown_mime.append(item)
+
+        if video_by_mime:
+            video_by_mime.sort(key=lambda x: x["size"], reverse=True)
+            video = video_by_mime[0]["url"]
+        else:
+            pool = unknown_mime if unknown_mime else probed
+            pool.sort(key=lambda x: x["size"], reverse=True)
+            if pool and pool[0]["size"] > 0:
+                video = pool[0]["url"]
+            else:
+                video = direct_candidates[-1]
+
     return {
+        "video": video,
         "subtitles": subtitles,
-        "candidates": direct_candidates,
     }
-
-
-def pick_video_url(candidates: list, probed_items: list) -> str:
-    if not candidates:
-        return ""
-    if len(candidates) == 1:
-        return candidates[0]
-
-    video_by_mime = []
-    unknown_mime = []
-
-    for item in probed_items:
-        ctype = item.get("type", "")
-        if ctype.startswith("video/"):
-            video_by_mime.append(item)
-        elif not ctype.startswith("audio/"):
-            unknown_mime.append(item)
-
-    if video_by_mime:
-        video_by_mime.sort(key=lambda x: x.get("size", 0), reverse=True)
-        return video_by_mime[0]["url"]
-
-    pool = unknown_mime if unknown_mime else probed_items
-    pool.sort(key=lambda x: x.get("size", 0), reverse=True)
-
-    if pool and pool[0].get("size", 0) > 0:
-        return pool[0]["url"]
-
-    return str(candidates[-1])
 
 
 def parse_release_date(raw_text: str) -> str:
@@ -525,6 +485,50 @@ def parse_detail_metadata(detail_html: str, fallback: dict) -> dict:
     return data
 
 
+def process_single_movie(
+    item: dict,
+    movie_url: str,
+    base_domain: str,
+    custom_cookie: str = "",
+    retries: int = 2,
+) -> dict:
+    if not movie_url:
+        return item
+
+    current_item = dict(item)
+    parsed_movie = urllib.parse.urlparse(movie_url)
+    movie_host = f"{parsed_movie.scheme}://{parsed_movie.netloc}" if parsed_movie.netloc else base_domain
+
+    for attempt in range(retries + 1):
+        if attempt > 0:
+            time.sleep(1.5 * attempt)
+
+        movie_opener = create_opener()
+        page_res = http_get(movie_opener, movie_url, referer="", is_iframe=False, cookie=custom_cookie, timeout=25)
+        if not page_res["body"] or page_res["code"] != 200:
+            continue
+
+        current_item = parse_detail_metadata(page_res["body"], current_item)
+        iframe_src = find_iframe_src(page_res["body"])
+        if not iframe_src:
+            continue
+
+        iframe_url = iframe_src if iframe_src.startswith("http") else f"{movie_host}{iframe_src}"
+        iframe_res = http_get(movie_opener, iframe_url, referer=movie_url, is_iframe=True, cookie=custom_cookie, timeout=25)
+        if not iframe_res["body"] or iframe_res["code"] != 200:
+            continue
+
+        stream_data = extract_and_classify_streams(movie_opener, iframe_res["body"], iframe_url)
+        if stream_data["subtitles"]:
+            current_item["subtitles"] = stream_data["subtitles"]
+        if stream_data["video"]:
+            current_item["streamUrl"] = stream_data["video"]
+            current_item["downUrl"] = stream_data["video"]
+            return current_item
+
+    return current_item
+
+
 def detect_total_pages(page_html: str, current_page: int) -> int:
     max_page = current_page
 
@@ -552,17 +556,24 @@ def detect_total_pages(page_html: str, current_page: int) -> int:
     return max_page
 
 
-def resolve_active_domain(opener: urllib.request.OpenerDirector, filter_path: str, cookie: str = "") -> str:
+def resolve_active_domain(
+    filter_path: str,
+    cookie: str = "",
+    exclude_domain: str = "",
+) -> str:
     env_domain = os.getenv("BASE_DOMAIN", "").strip().rstrip("/")
-    candidates = [env_domain] if env_domain else FALLBACK_DOMAINS
+    candidates = ([env_domain] if env_domain else []) + [
+        d for d in FALLBACK_DOMAINS if d != env_domain and d != exclude_domain
+    ]
 
     for domain in candidates:
-        res = fetch_single(opener, f"{domain}{filter_path}", f"{domain}/", "document", cookie, 15)
+        opener = create_opener()
+        res = http_get(opener, f"{domain}{filter_path}", referer=f"{domain}/", is_iframe=False, cookie=cookie, timeout=15)
         if res["code"] == 200 and "movie-card" in res["body"]:
             log(f"[*] Active domain selected: {domain}")
             return domain
 
-    return candidates[0]
+    return candidates[0] if candidates else FALLBACK_DOMAINS[0]
 
 
 def load_saved_items(file_path: str) -> list:
@@ -650,7 +661,6 @@ def save_ordered_pages(pages_store: dict, initial_existing: list, file_path: str
 
 
 def scrape_single_page(
-    opener: urllib.request.OpenerDirector,
     page: int,
     base_domain: str,
     filter_path: str,
@@ -660,12 +670,25 @@ def scrape_single_page(
     target_url = f"{base_domain}{filter_path}/page/{page}" if page > 1 else f"{base_domain}{filter_path}"
 
     list_res = {"body": "", "code": 0, "error": ""}
-    for attempt in range(2):
-        list_res = fetch_single(opener, target_url, f"{base_domain}/", "document", custom_cookie, 22)
+    for attempt in range(3):
+        list_opener = create_opener()
+        list_res = http_get(list_opener, target_url, referer=f"{base_domain}/", is_iframe=False, cookie=custom_cookie, timeout=25)
         if list_res["body"] and list_res["code"] == 200:
             break
-        if attempt == 0:
-            time.sleep(3.0 if list_res["code"] in (400, 403, 429) else 1.0)
+        if list_res["code"] == 404:
+            break
+        time.sleep(3.0 * (attempt + 1))
+
+    if list_res["code"] == 404:
+        return {
+            "ok": True,
+            "code": 404,
+            "page": page,
+            "total_pages": max(1, page - 1),
+            "items": [],
+            "with_stream": 0,
+            "error": "",
+        }
 
     if not list_res["body"] or list_res["code"] != 200:
         err_msg = f"HTTP {list_res['code']}" + (f" - {list_res['error']}" if list_res["error"] else "")
@@ -756,65 +779,45 @@ def scrape_single_page(
             "ok": True,
             "code": 200,
             "page": page,
-            "total_pages": page,
+            "total_pages": max(1, page - 1),
             "items": [],
             "with_stream": 0,
             "error": "",
         }
 
-    movie_requests = {
-        idx: {"url": link, "referer": target_url}
-        for idx, link in movie_links.items()
-        if link
-    }
-    movie_pages = fetch_batch(opener, movie_requests, dest="document", max_workers=3, cookie=custom_cookie)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        future_to_idx = {
+            executor.submit(
+                process_single_movie,
+                items[idx],
+                movie_links[idx],
+                base_domain,
+                custom_cookie,
+                2,
+            ): idx
+            for idx in range(len(items))
+        }
+        for future in as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            try:
+                items[idx] = future.result()
+            except Exception:
+                pass
 
-    iframe_urls = {}
-    iframe_requests = {}
-    for idx, detail_html in movie_pages.items():
-        items[idx] = parse_detail_metadata(detail_html, items[idx])
-        iframe_src = find_iframe_src(detail_html)
-        if iframe_src:
-            iframe_url = iframe_src if iframe_src.startswith("http") else f"{base_domain}{iframe_src}"
-            iframe_urls[idx] = iframe_url
-            iframe_requests[idx] = {
-                "url": iframe_url,
-                "referer": movie_links[idx],
-            }
+    missing_indices = [idx for idx, it in enumerate(items) if not it.get("streamUrl") and movie_links.get(idx)]
+    if missing_indices:
+        time.sleep(2.0)
+        for idx in missing_indices:
+            items[idx] = process_single_movie(
+                items[idx],
+                movie_links[idx],
+                base_domain,
+                custom_cookie,
+                2,
+            )
+            time.sleep(0.6)
 
-    iframe_pages = fetch_batch(opener, iframe_requests, dest="iframe", max_workers=3, cookie=custom_cookie)
-
-    parsed_streams = {}
-    probe_requests = {}
-
-    for idx, iframe_html in iframe_pages.items():
-        parsed = parse_iframe_candidates(iframe_html)
-        parsed_streams[idx] = parsed
-        items[idx]["subtitles"] = parsed["subtitles"]
-
-        if len(parsed["candidates"]) > 1:
-            for c_idx, cand_url in enumerate(parsed["candidates"]):
-                probe_requests[f"{idx}_{c_idx}"] = {
-                    "url": cand_url,
-                    "referer": iframe_urls.get(idx, f"{base_domain}/"),
-                }
-
-    probed_results = probe_batch(opener, probe_requests, max_workers=4)
-
-    with_stream = 0
-    for idx, parsed in parsed_streams.items():
-        probed_for_movie = []
-        if len(parsed["candidates"]) > 1:
-            for c_idx in range(len(parsed["candidates"])):
-                p_key = f"{idx}_{c_idx}"
-                if p_key in probed_results:
-                    probed_for_movie.append(probed_results[p_key])
-
-        video_url = pick_video_url(parsed["candidates"], probed_for_movie)
-        items[idx]["streamUrl"] = video_url
-        items[idx]["downUrl"] = video_url
-        if video_url:
-            with_stream += 1
+    with_stream = sum(1 for it in items if it.get("streamUrl"))
 
     return {
         "ok": True,
@@ -837,8 +840,7 @@ def main() -> None:
     parser.add_argument("--cookie", default=os.getenv("MLBD_COOKIE", ""), help="Optional Cookie header string")
     args = parser.parse_args()
 
-    opener = create_opener()
-    base_domain = resolve_active_domain(opener, FILTER_PATH, args.cookie)
+    base_domain = resolve_active_domain(FILTER_PATH, args.cookie)
 
     initial_existing = load_saved_items(args.output)
     pages_store = {}
@@ -846,7 +848,7 @@ def main() -> None:
     start_page = max(1, args.start)
     page = start_page
     end_page = max(0, args.end)
-    delay_sec = max(1.0, args.delay)
+    delay_sec = max(1.5, args.delay)
     consecutive_errors = 0
 
     log(f"[*] Target Output File: {args.output}")
@@ -855,26 +857,16 @@ def main() -> None:
 
     while True:
         t0 = time.time()
-        res = scrape_single_page(opener, page, base_domain, FILTER_PATH, args.category, args.cookie)
+        res = scrape_single_page(page, base_domain, FILTER_PATH, args.category, args.cookie)
         elapsed = round(time.time() - t0, 2)
 
         if not res["ok"]:
-            if page > 1 and res["code"] == 400:
-                alt_domain = resolve_active_domain(opener, FILTER_PATH, args.cookie)
-                if alt_domain != base_domain:
-                    base_domain = alt_domain
-                    res = scrape_single_page(opener, page, base_domain, FILTER_PATH, args.category, args.cookie)
-                    elapsed = round(time.time() - t0, 2)
-
-        if not res["ok"]:
-            if page > 1 and res["code"] == 400:
-                log(f"[✓] Page {page} returned HTTP 400 (end of available pages). Stopping cleanly.")
-                break
-
-            log(f"[!] Page {page} failed ({res['error']}). Cooling down 8s and retrying...")
+            log(f"[!] Page {page} failed ({res['error']}). Switching mirror & cooling down 8s...")
             time.sleep(8)
-            opener = create_opener()
-            res = scrape_single_page(opener, page, base_domain, FILTER_PATH, args.category, args.cookie)
+            alt_domain = resolve_active_domain(FILTER_PATH, args.cookie, exclude_domain=base_domain)
+            if alt_domain:
+                base_domain = alt_domain
+            res = scrape_single_page(page, base_domain, FILTER_PATH, args.category, args.cookie)
             elapsed = round(time.time() - t0, 2)
 
         if not res["ok"]:
